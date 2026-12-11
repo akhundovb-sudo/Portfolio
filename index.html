@@ -876,13 +876,52 @@
             var REACH = 220;    // radius the structure shows within, px
             var DEPTH = 16;     // dip at rest, px
             var PRESS = 18;     // extra dip while pressed, px
-            var RIPPLE_MS = 720, RIPPLE_R = 260, RIPPLE_W = 26; // press wave
+            // Press wave: a ring runs out from the press at a steady speed and
+            // shoves each dot it crosses outward; the dots carry that push
+            // (velocity) and spring back with a little wobble.
+            var RIPPLE_MS = 900, RIPPLE_SPEED = 0.9, RIPPLE_W = 26; // ms, px/ms, px
+            var KICK = 3.2, SPRING = 0.05, DAMP = 0.84;
             var ripples = [];
+            var cols = 0, rows = 0, off = new Float32Array(0); // per dot: ox, oy, vx, vy
+            var moving = false;
             function ripple(x, y) {
                 if (reduceMotion.matches) return;
                 ripples.push({ x: x, y: y, t0: performance.now() });
                 if (ripples.length > 4) ripples.shift();
                 kick();
+            }
+            // One physics step per frame for every dot (the wave covers the
+            // whole hero, not only the area around the cursor).
+            function stepWave(now) {
+                ripples = ripples.filter(function (rp) { return now - rp.t0 < RIPPLE_MS; });
+                if (!ripples.length && !moving) return;
+                moving = false;
+                for (var c = 0; c < cols; c++) {
+                    for (var r = 0; r < rows; r++) {
+                        var j = (c * rows + r) * 4;
+                        var x = c * STEP + off[j], y = r * STEP + off[j + 1];
+                        var vx = off[j + 2], vy = off[j + 3];
+                        for (var i = 0; i < ripples.length; i++) {
+                            var rp = ripples[i], t = now - rp.t0;
+                            var ex = x - rp.x, ey = y - rp.y, ed = Math.sqrt(ex * ex + ey * ey) + 0.001;
+                            var band = 1 - Math.min(1, Math.abs(ed - t * RIPPLE_SPEED) / RIPPLE_W);
+                            if (band > 0) {
+                                var a = KICK * band * (1 - t / RIPPLE_MS);
+                                vx += ex / ed * a;
+                                vy += ey / ed * a;
+                            }
+                        }
+                        vx = (vx - off[j] * SPRING) * DAMP;
+                        vy = (vy - off[j + 1] * SPRING) * DAMP;
+                        var ox = off[j] + vx, oy = off[j + 1] + vy;
+                        if (Math.abs(vx) + Math.abs(vy) > 0.02 || Math.abs(ox) + Math.abs(oy) > 0.05) {
+                            moving = true;
+                        } else {
+                            ox = oy = vx = vy = 0;
+                        }
+                        off[j] = ox; off[j + 1] = oy; off[j + 2] = vx; off[j + 3] = vy;
+                    }
+                }
             }
 
             var dpr = 1, width = 0, height = 0;
@@ -897,6 +936,12 @@
                 height = r.height;
                 canvas.width = Math.round(width * dpr);
                 canvas.height = Math.round(height * dpr);
+                var nc = Math.floor(width / STEP) + 1, nr = Math.floor(height / STEP) + 1;
+                if (nc !== cols || nr !== rows) {
+                    cols = nc; rows = nr;
+                    off = new Float32Array(cols * rows * 4);
+                    moving = false;
+                }
                 draw();
             }
 
@@ -924,7 +969,8 @@
             function draw() {
                 ctx.setTransform(1, 0, 0, 1, 0, 0);
                 ctx.clearRect(0, 0, canvas.width, canvas.height);
-                if (shown < 0.005 && !ripples.length) return;
+                var waving = ripples.length || moving;
+                if (shown < 0.005 && !waving) return;
                 ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
                 var depth = reduceMotion.matches ? 0 : (DEPTH + PRESS * pressed) * shown;
@@ -932,34 +978,29 @@
                 // Dots at the grid points: the "structure" surfacing around the
                 // cursor. A press sends a ring out from it (ripples): the dots
                 // it passes are pushed outward, swell and brighten, so the ring
-                // shows past the cursor's own reach too.
+                // shows past the cursor's own reach too. While the wave runs or
+                // dots still settle, the whole grid is drawn.
                 var now = performance.now();
-                ripples = ripples.filter(function (rp) { return now - rp.t0 < RIPPLE_MS; });
-                var reach = REACH;
-                ripples.forEach(function (rp) {
-                    reach = Math.max(reach, Math.hypot(rp.x - pos.x, rp.y - pos.y) + RIPPLE_R + RIPPLE_W);
-                });
-                var rx0 = Math.max(0, Math.floor((pos.x - reach) / STEP) * STEP);
-                var rx1 = Math.min(width, Math.ceil((pos.x + reach) / STEP) * STEP);
-                var ry0 = Math.max(0, Math.floor((pos.y - reach) / STEP) * STEP);
-                var ry1 = Math.min(height, Math.ceil((pos.y + reach) / STEP) * STEP);
+                var cx0 = 0, cx1 = cols - 1, cy0 = 0, cy1 = rows - 1;
+                if (!waving) {
+                    cx0 = Math.max(0, Math.floor((pos.x - REACH) / STEP));
+                    cx1 = Math.min(cols - 1, Math.ceil((pos.x + REACH) / STEP));
+                    cy0 = Math.max(0, Math.floor((pos.y - REACH) / STEP));
+                    cy1 = Math.min(rows - 1, Math.ceil((pos.y + REACH) / STEP));
+                }
                 var colour = ink();
-                for (var gx = rx0; gx <= rx1; gx += STEP) {
-                    for (var gy = ry0; gy <= ry1; gy += STEP) {
-                        var q = displace(gx, gy, depth);
-                        var px = q[0], py = q[1];
+                for (var c = cx0; c <= cx1; c++) {
+                    for (var r = cy0; r <= cy1; r++) {
+                        var j = (c * rows + r) * 4;
+                        var q = displace(c * STEP, r * STEP, depth);
+                        var px = q[0] + off[j], py = q[1] + off[j + 1];
                         var na = Math.min(0.34, alphaAt(q[2]) * 2.4);
                         var size = 1 + 0.7 * Math.min(1, na / 0.34);
-                        for (var i = 0; i < ripples.length; i++) {
-                            var rp = ripples[i], t = (now - rp.t0) / RIPPLE_MS;
-                            var ex = px - rp.x, ey = py - rp.y, ed = Math.sqrt(ex * ex + ey * ey) || 1;
-                            var ring = RIPPLE_R * (1 - Math.pow(1 - t, 3));
-                            var bump = (1 - t) * Math.exp(-Math.pow((ed - ring) / RIPPLE_W, 2));
-                            px += ex / ed * bump * 7;
-                            py += ey / ed * bump * 7;
-                            size += bump * 1.6;
-                            na = Math.max(na, bump * 0.42);
-                        }
+                        // A dot shows (and swells) with how far the wave has
+                        // knocked it, so it fades as it settles back.
+                        var bump = Math.min(1, Math.sqrt(off[j] * off[j] + off[j + 1] * off[j + 1]) / 8);
+                        size += bump * 1.6;
+                        na = Math.max(na, bump * 0.42);
                         if (na > 0.012) {
                             ctx.fillStyle = 'rgba(' + colour + ', ' + na.toFixed(3) + ')';
                             ctx.beginPath();
@@ -976,10 +1017,11 @@
                 pos.y += (target.y - pos.y) * ease;
                 shown += (shownTarget - shown) * (reduceMotion.matches ? 1 : 0.1);
                 pressed += (pressedTarget - pressed) * 0.2;
+                stepWave(performance.now());
                 draw();
                 var settled = Math.abs(target.x - pos.x) < 0.2 && Math.abs(target.y - pos.y) < 0.2 &&
                     Math.abs(shownTarget - shown) < 0.004 && Math.abs(pressedTarget - pressed) < 0.004 &&
-                    !ripples.length;
+                    !ripples.length && !moving;
                 if (settled) {
                     shown = shownTarget; pressed = pressedTarget;
                     draw();
